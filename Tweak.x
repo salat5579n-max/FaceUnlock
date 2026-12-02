@@ -2,10 +2,42 @@
 #import <AVFoundation/AVFoundation.h>
 #import <Vision/Vision.h>
 #import <CoreImage/CoreImage.h>
+#import <notify.h>
 
 static NSString *const kDir = @"/var/mobile/Library/FaceUnlock";
 static NSString *const kFaces = @"/var/mobile/Library/FaceUnlock/faces.data";
 static NSString *const kConfig = @"/var/mobile/Library/FaceUnlock/config.plist";
+
+static __weak UIViewController *gVC;
+
+static void FUAlert(UIViewController *vc, NSString *title, NSString *msg) {
+    if (!vc) return;
+    UIAlertController *a = [UIAlertController alertControllerWithTitle:title message:msg preferredStyle:UIAlertControllerStyleAlert];
+    [a addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+    [vc presentViewController:a animated:YES completion:nil];
+}
+
+static void FUAskPass(UIViewController *vc) {
+    UIAlertController *a = [UIAlertController alertControllerWithTitle:@"Код-пароль"
+        message:@"Нужен, чтобы разблокировать телефон. Оставь пустым, если пароля нет."
+        preferredStyle:UIAlertControllerStyleAlert];
+    [a addTextFieldWithConfigurationHandler:^(UITextField *t) {
+        t.secureTextEntry = YES;
+        t.keyboardType = UIKeyboardTypeNumberPad;
+        t.placeholder = @"Код";
+    }];
+    __weak UIAlertController *wa = a;
+    [a addAction:[UIAlertAction actionWithTitle:@"Сохранить" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) {
+        NSString *pass = wa.textFields.firstObject.text ?: @"";
+        NSMutableDictionary *cfg = [[NSDictionary dictionaryWithContentsOfFile:kConfig] mutableCopy] ?: [NSMutableDictionary dictionary];
+        cfg[@"passcode"] = pass;
+        if (!cfg[@"threshold"]) cfg[@"threshold"] = @0.45;
+        [[NSFileManager defaultManager] createDirectoryAtPath:kDir withIntermediateDirectories:YES attributes:nil error:nil];
+        [cfg writeToFile:kConfig atomically:YES];
+    }]];
+    [a addAction:[UIAlertAction actionWithTitle:@"Отмена" style:UIAlertActionStyleCancel handler:nil]];
+    [vc presentViewController:a animated:YES completion:nil];
+}
 
 @interface SBLockScreenManager : NSObject
 + (instancetype)sharedInstance;
@@ -124,6 +156,7 @@ static NSString *const kConfig = @"/var/mobile/Library/FaceUnlock/config.plist";
             [d writeToFile:kFaces atomically:YES];
             self.enrolling = NO;
             [self stop];
+            dispatch_async(dispatch_get_main_queue(), ^{ FUAlert(gVC, @"Готово", @"Лицо записано. Заблокируй телефон и проверь."); });
         }
         return;
     }
@@ -153,16 +186,52 @@ static NSString *const kConfig = @"/var/mobile/Library/FaceUnlock/config.plist";
 }
 @end
 
+@interface CSCoverSheetViewController : UIViewController
+@end
+
 %hook CSCoverSheetViewController
 - (void)viewDidAppear:(BOOL)animated {
     %orig;
+    gVC = self;
+    if (![self.view viewWithTag:7005]) {
+        UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+        b.tag = 7005;
+        UIImage *img = [UIImage imageWithContentsOfFile:@"/var/mobile/Library/FaceUnlock/icon.png"];
+        if (!img) img = [UIImage systemImageNamed:@"faceid"];
+        [b setImage:img forState:UIControlStateNormal];
+        b.tintColor = [UIColor whiteColor];
+        b.frame = CGRectMake(14, 56, 40, 40);
+        [b addTarget:self action:NSSelectorFromString(@"fu_menu") forControlEvents:UIControlEventTouchUpInside];
+        [self.view addSubview:b];
+    }
     if ([[%c(SBLockScreenManager) sharedInstance] isUILocked]) [[FUController shared] start];
 }
+
 - (void)viewWillDisappear:(BOOL)animated {
     %orig;
     [[FUController shared] stop];
 }
+
+%new
+- (void)fu_menu {
+    UIAlertController *a = [UIAlertController alertControllerWithTitle:@"FaceUnlock" message:nil preferredStyle:UIAlertControllerStyleAlert];
+    [a addAction:[UIAlertAction actionWithTitle:@"Записать лицо" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) {
+        [[FUController shared] beginEnroll];
+    }]];
+    [a addAction:[UIAlertAction actionWithTitle:@"Ввести код-пароль" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) {
+        FUAskPass(gVC);
+    }]];
+    [a addAction:[UIAlertAction actionWithTitle:@"Удалить лицо" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *x) {
+        [[NSFileManager defaultManager] removeItemAtPath:kFaces error:nil];
+    }]];
+    [a addAction:[UIAlertAction actionWithTitle:@"Отмена" style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:a animated:YES completion:nil];
+}
 %end
+
+static void clearCB(CFNotificationCenterRef c, void *o, CFStringRef n, const void *obj, CFDictionaryRef u) {
+    [[NSFileManager defaultManager] removeItemAtPath:kFaces error:nil];
+}
 
 static void enrollCB(CFNotificationCenterRef c, void *o, CFStringRef n, const void *obj, CFDictionaryRef u) {
     dispatch_async(dispatch_get_main_queue(), ^{ [[FUController shared] beginEnroll]; });
@@ -171,4 +240,6 @@ static void enrollCB(CFNotificationCenterRef c, void *o, CFStringRef n, const vo
 %ctor {
     CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), NULL, enrollCB,
         CFSTR("com.user.faceunlock.enroll"), NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
+    CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), NULL, clearCB,
+        CFSTR("com.user.faceunlock.clear"), NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
 }
